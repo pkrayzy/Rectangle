@@ -29,11 +29,11 @@ struct FootprintPresentation {
 }
 
 enum FootprintAnimationGeometry {
-    static func initialFrame(in destination: CGRect, from origin: CGPoint) -> CGRect {
+    static func initialFrame(in destination: CGRect, from origin: CGPoint, minimumExtent: CGFloat = 1) -> CGRect {
         // A zero-sized frame on a shared edge can attach to the neighboring
         // display's Space. Keep the first visible pixel inside the destination.
-        let width = min(1, destination.width)
-        let height = min(1, destination.height)
+        let width = min(max(1, minimumExtent), destination.width)
+        let height = min(max(1, minimumExtent), destination.height)
         return CGRect(x: min(max(origin.x, destination.minX), destination.maxX - width),
                       y: min(max(origin.y, destination.minY), destination.maxY - height),
                       width: width, height: height)
@@ -120,7 +120,11 @@ final class FootprintShadow {
 
 class FootprintWindow: NSWindow {
     private let surface = NSView()
-    private let effectView = NSVisualEffectView()
+    private lazy var effectView = BlurSurfaceView(material: .fullScreenUI, cornerRadius: FootprintStyle.cornerRadius) { [weak self] in
+        let usesBlur = self?.presentation.usesBlur == true
+        return .init(usesLiquidGlass: usesBlur && Defaults.blurMaterial.value == .liquidGlass,
+                     appearance: usesBlur ? Defaults.blurAppearance.value.appearance : nil)
+    }
     private let decoration = CAShapeLayer()
     private let shadow = FootprintShadow()
     private let shadowView = NSView()
@@ -134,7 +138,6 @@ class FootprintWindow: NSWindow {
     private var moving = false
     private var geometryAnimation: WindowFrameAnimation?
     private var geometryTimer: Timer?
-    private let capturePauseID = UUID()
     private var foregroundWindowID: CGWindowID?
     private var foregroundProcessID: pid_t?
     private var placementGeneration: UUID?
@@ -149,6 +152,8 @@ class FootprintWindow: NSWindow {
                               animationRequested: Defaults.footprintAnimationDurationMultiplier.value > 0,
                               accessibility: options)
     }
+
+    var usesLiquidGlass: Bool { presentation.usesBlur && effectView.usesLiquidGlass }
 
     init(initialFrame: CGRect = .zero,
          accessibility: @escaping () -> FootprintAccessibility = { .current }) {
@@ -175,9 +180,6 @@ class FootprintWindow: NSWindow {
         root.addSubview(surface)
         surface.layer?.cornerRadius = FootprintStyle.cornerRadius
         surface.layer?.masksToBounds = true
-        effectView.material = .fullScreenUI
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
         surface.addSubview(effectView)
         surface.layer?.addSublayer(decoration)
         // AppKit attaches the effect view's backing layer later, above existing sublayers.
@@ -185,16 +187,9 @@ class FootprintWindow: NSWindow {
         decoration.contentsScale = backingScaleFactor
         decoration.contentsFormat = .RGBA8Uint
         if #available(macOS 26, *) { decoration.preferredDynamicRange = .standard }
-        let radius = FootprintStyle.cornerRadius
-        let mask = NSImage(size: NSSize(width: radius * 2 + 1, height: radius * 2 + 1), flipped: false) { rect in
-            NSColor.white.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-            return true
-        }
-        mask.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
-        mask.resizingMode = .stretch
-        effectView.maskImage = mask
         contentView = root
+        effectView.onStyleChange = { [weak self] in self?.refreshAccessibility(refreshMaterial: false) }
+        effectView.onAppearanceChange = { [weak self] in self?.updateAppearance(refreshMaterial: false) }
         root.appearanceDidChange = { [weak self] in self?.updateAppearance() }
         updateAppearance()
         accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -204,12 +199,13 @@ class FootprintWindow: NSWindow {
 
     deinit {
         geometryTimer?.invalidate()
-        WindowAnimationCaptureGate.shared.end(capturePauseID)
         if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
     }
 
-    private func updateAppearance() {
+    private func updateAppearance(refreshMaterial: Bool = true) {
         let style = presentation
+        if refreshMaterial { effectView.refresh() }
+        let glass = usesLiquidGlass
         let requested = style.usesBlur ? Defaults.blurAppearance.value.appearance : nil
         if appearance?.name != requested?.name { appearance = requested }
         let dark = (contentView?.effectiveAppearance ?? effectiveAppearance).bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
@@ -219,7 +215,9 @@ class FootprintWindow: NSWindow {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         effectView.isHidden = !style.usesBlur
-        shadowView.isHidden = !style.usesBlur
+        surface.layer?.masksToBounds = !glass
+        decoration.isHidden = glass
+        shadowView.isHidden = !style.usesBlur || glass
         decoration.fillColor = color.withAlphaComponent(tint).cgColor
         decoration.strokeColor = (style.usesBlur ? FootprintStyle.borderColor(isDark: dark) : NSColor.lightGray).cgColor
         decoration.lineWidth = style.usesBlur ? FootprintStyle.borderWidth : max(0, CGFloat(Defaults.footprintBorderWidth.value))
@@ -254,11 +252,9 @@ class FootprintWindow: NSWindow {
         let generation = UUID()
         geometryGeneration = generation
         moving = duration > 0
-        if moving { WindowAnimationCaptureGate.shared.begin(capturePauseID) }
         let arrived = { [weak self] in
             guard let self, self.geometryGeneration == generation else { return }
             self.moving = false
-            self.updateCaptureGate()
             self.tracePresentation("arrived")
         }
         if duration > 0 {
@@ -292,7 +288,6 @@ class FootprintWindow: NSWindow {
         } else {
             applyGeometry(rect, duration: duration, completion: arrived)
         }
-        updateCaptureGate()
     }
 
     private func applyGeometry(_ rect: CGRect, duration: TimeInterval, completion: (() -> Void)? = nil) {
@@ -347,7 +342,7 @@ class FootprintWindow: NSWindow {
         updateAppearance()
         PreviewLayerTransition.set(shadow.container, "opacity", to: Float(1), duration: 0)
         if fresh {
-            let initial = presentation.animates ? origin.map { FootprintAnimationGeometry.initialFrame(in: rect, from: $0) } : nil
+            let initial = presentation.animates ? origin.map { FootprintAnimationGeometry.initialFrame(in: rect, from: $0, minimumExtent: usesLiquidGlass ? FootprintStyle.cornerRadius * 2 + 8 : 1) } : nil
             setGeometry(initial ?? rect, duration: 0)
             // Publish the new starting geometry before reading presentation layers again.
             CATransaction.flush()
@@ -421,13 +416,10 @@ class FootprintWindow: NSWindow {
 
     private func startFade(to opacity: CGFloat, duration: TimeInterval) {
         guard let layer = contentView?.layer else { return }
-        if duration > 0 { WindowAnimationCaptureGate.shared.begin(capturePauseID) }
         fade.set(layer, to: opacity, duration: duration) { [weak self] in
             guard let self else { return }
             if !self.showing { self.hidePreview() }
-            self.updateCaptureGate()
         }
-        updateCaptureGate()
     }
 
     private func hidePreview() {
@@ -435,13 +427,11 @@ class FootprintWindow: NSWindow {
         tracePresentation("hidden")
     }
 
-    private func updateCaptureGate() {
-        if moving || fade.isAnimating { WindowAnimationCaptureGate.shared.begin(capturePauseID) }
-        else { WindowAnimationCaptureGate.shared.end(capturePauseID) }
-    }
+    /// Whether the preview is still moving or fading.
+    var isAnimating: Bool { moving || fade.isAnimating }
 
-    func refreshAccessibility() {
-        updateAppearance()
+    func refreshAccessibility(refreshMaterial: Bool = true) {
+        updateAppearance(refreshMaterial: refreshMaterial)
         if !presentation.animates || moving {
             stopGeometry()
             setGeometry(destination, duration: 0)
@@ -466,13 +456,12 @@ class FootprintWindow: NSWindow {
         fade.cancel()
         geometryGeneration = UUID()
         moving = false
-        WindowAnimationCaptureGate.shared.end(capturePauseID)
         super.close()
     }
 
     private func tracePresentation(_ event: String, target: CGRect? = nil) {
         let rect = (target ?? displayedRect).screenFlipped
-        WindowAnimationDiagnostics.event("footprint." + event, fields: ["windowID": windowNumber,
+        DiagnosticTrace.event("footprint." + event, fields: ["windowID": windowNumber,
             "frame": [rect.minX, rect.minY, rect.width, rect.height],
             "alpha": contentView?.layer?.presentation()?.opacity ?? contentView?.layer?.opacity ?? 0,
             "shadowOpacity": shadow.container.presentation()?.opacity ?? shadow.container.opacity,
